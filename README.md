@@ -1,10 +1,11 @@
-# What model does my API key support (wmd-my-API-ks)
+# What model does my API key support (wmd-my-API-ks) `v3.0.0`
 
 An interactive, premium Terminal User Interface (TUI) application built in Python using **Textual** to check exactly which LLM models your API keys support, distinguish between free-tier restrictions and true quota exhaustion, and keep a secure history of your keys.
 
 Designed specifically for beginners and developers to quickly resolve "wrong model" errors and identify plan limitations before integrating keys into applications.
 
 For a complete breakdown of the code and instructions on how to test it, see the [Project Walkthrough](walkthrough.md).
+For official provider specs, rate limits, and free tier criteria, see the [Provider API Specs & Rate Limits Guide](MODELS_INFO.md).
 
 ---
 
@@ -53,6 +54,19 @@ run.bat
 - **First Run**: The script will automatically verify Python, set up a local virtual environment (`.venv`), install dependencies, and **automatically create a "Model Checker" shortcut on your Desktop**.
 - **Subsequent Runs**: Double-clicking `run.bat` (or running `.\run.ps1`) bypasses all environment checks and launches the TUI instantly (under 100ms).
 - **Desktop Launch**: You can simply double-click the **Model Checker** shortcut icon on your Windows Desktop to open and use the TUI application directly!
+
+---
+
+## Standalone Windows Executable & CI/CD
+
+- Download pre-built `wmd-my-API-ks.exe` binaries from **GitHub Releases** (automatically tested, packaged with PyInstaller, and stamped with Windows version metadata by `.github/workflows/build-release.yml`).
+- Or check the CLI version / build locally:
+  ```powershell
+  python app.py --version
+  pip install pyinstaller
+  pyinstaller --clean --noconfirm wmd-my-API-ks.spec
+  ```
+- Tagging a release (matching `version.py`, e.g. `git tag v3.0.0 && git push origin v3.0.0`) automatically publishes a GitHub Release with `wmd-my-API-ks.exe` and its SHA-256 checksum.
 
 ---
 

@@ -16,22 +16,23 @@ class ModelCheckResult:
 # Curated lists of popular/current models for fallback testing
 PROVIDER_MODELS = {
     "Gemini": [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
         "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite-preview-02-05",
-        "gemini-2.0-pro-exp-02-05",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
+        "gemini-omni-1.2-flash",
+        "gemini-omni-1.1-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
-        "gemma-4-31b-it",
-        "gemini-robotics-er-1.6-preview",
-        "gemini-1.0-pro"
+        "gemini-2.5-flash-lite",
+        "gemini-robotics-er-2-preview",
     ],
     "OpenAI": [
         "gpt-4o-mini",
@@ -49,11 +50,35 @@ PROVIDER_MODELS = {
         "claude-3-haiku-20240307"
     ],
     "OpenRouter": [
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "meta-llama/llama-3.2-3b-instruct:free",
+        "qwen/qwen3-coder:free",
+        "qwen/qwen3-next-80b-a3b-instruct:free",
+        "openai/gpt-oss-120b:free",
+        "openai/gpt-oss-20b:free",
+        "nousresearch/hermes-3-llama-3.1-405b:free",
+        "nvidia/nemotron-3-super-120b-a12b:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "nvidia/nemotron-3-nano-30b-a3b:free",
+        "nvidia/nemotron-3.5-content-safety:free",
+        "nvidia/nemotron-nano-12b-v2-vl:free",
+        "nvidia/nemotron-nano-9b-v2:free",
+        "poolside/laguna-xs-2.1:free",
+        "poolside/laguna-xs.2:free",
+        "poolside/laguna-m.1:free",
+        "cohere/north-mini-code:free",
+        "liquid/lfm-2.5-1.2b-thinking:free",
+        "liquid/lfm-2.5-1.2b-instruct:free",
+        "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
+        "openrouter/free",
         "google/gemini-2.5-flash",
         "openai/gpt-4o-mini",
         "anthropic/claude-3.5-haiku",
-        "meta-llama/llama-3.3-70b-instruct",
-        "deepseek/deepseek-chat"
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-r1"
     ],
     "Groq": [
         "llama-3.3-70b-versatile",
@@ -138,23 +163,34 @@ class APIKeyChecker:
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 if self.provider == "Gemini":
-                    # Google Gemini models.list endpoint
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={self.api_key}"
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
+                    # Google Gemini models.list endpoint (paginated; max pageSize=1000)
+                    fetched = []
+                    page_token = None
+                    for _ in range(5):
+                        params = {"pageSize": 1000, "key": self.api_key}
+                        if page_token:
+                            params["pageToken"] = page_token
+                        resp = await client.get(
+                            "https://generativelanguage.googleapis.com/v1beta/models",
+                            params=params,
+                        )
+                        if resp.status_code != 200:
+                            break
                         data = resp.json()
-                        fetched = [m["name"].split("/")[-1] for m in data.get("models", []) 
-                                   if "generateContent" in m.get("supportedGenerationMethods", [])]
-                        if fetched:
-                            # Prioritize fetched but keep the order of our curated ones first
-                            unique_models = []
-                            for m in fetched:
-                                if m not in unique_models:
-                                    unique_models.append(m)
-                            for m in models:
-                                if m not in unique_models:
-                                    unique_models.append(m)
-                            return unique_models
+                        fetched.extend(
+                            m["name"].split("/")[-1]
+                            for m in data.get("models", [])
+                            if "generateContent" in m.get("supportedGenerationMethods", [])
+                        )
+                        page_token = data.get("nextPageToken")
+                        if not page_token:
+                            break
+
+                    if fetched:
+                        # Keep curated flagship models in priority order first, then any additional live models
+                        fetched_set = set(fetched)
+                        curated_present = [m for m in models if m in fetched_set]
+                        return list(dict.fromkeys(curated_present + fetched + models))
                 elif self.provider in ["OpenAI", "OpenAI-Compatible"]:
                     url = "https://api.openai.com/v1/models"
                     resp = await client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
@@ -181,6 +217,33 @@ class APIKeyChecker:
                         fetched = [m["id"] for m in data.get("data", [])]
                         if fetched:
                             return fetched
+                elif self.provider == "OpenRouter":
+                    url = "https://openrouter.ai/api/v1/models"
+                    resp = await client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        fetched = data.get("data", [])
+                        free_ids = []
+                        popular_ids = []
+                        target_popular = [
+                            "google/gemini-2.5-flash", "google/gemini-2.0-flash-001",
+                            "openai/gpt-4o-mini", "openai/gpt-4o",
+                            "anthropic/claude-3.5-haiku", "anthropic/claude-3.5-sonnet",
+                            "deepseek/deepseek-chat", "deepseek/deepseek-r1",
+                            "meta-llama/llama-3.3-70b-instruct"
+                        ]
+                        for m in fetched:
+                            m_id = m.get("id", "")
+                            pricing = m.get("pricing", {})
+                            p_cost = float(pricing.get("prompt", "0") or 0)
+                            c_cost = float(pricing.get("completion", "0") or 0)
+                            if m_id.endswith(":free") or (p_cost == 0 and c_cost == 0):
+                                free_ids.append(m_id)
+                            elif m_id in target_popular:
+                                popular_ids.append(m_id)
+                        combined = list(dict.fromkeys(free_ids + popular_ids + models))
+                        if combined:
+                            return combined
             except Exception:
                 pass # Fall back to default curated models list
 
@@ -200,7 +263,8 @@ class APIKeyChecker:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
                 payload = {
                     "contents": [{"parts": [{"text": "say ."}]}],
-                    "generationConfig": {"maxOutputTokens": 1}
+                    # Thinking-capable Gemini models share maxOutputTokens across thought and output tokens
+                    "generationConfig": {"maxOutputTokens": 16}
                 }
                 resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
                 latency = (time.time() - start_time) * 1000.0
@@ -498,7 +562,7 @@ class APIKeyChecker:
 
         # Mock Restricted/Free Key Scenario
         if "free" in key_lower:
-            if "1.0-pro" in model:
+            if "1.0-pro" in model or "2.0-pro-exp" in model:
                 return ModelCheckResult(
                     model_name=model,
                     status="Unsupported/Inactive",
@@ -506,7 +570,13 @@ class APIKeyChecker:
                     error_message="Model deprecated or no access.",
                     latency_ms=latency
                 )
-            elif "pro" in model or "opus" in model or "gpt-4o" == model or "claude-3-5-sonnet" in model:
+            elif (
+                "pro" in model
+                or "opus" in model
+                or model == "gpt-4o"
+                or "claude-3-5-sonnet" in model
+                or any(tier in model for tier in ("carbon", "neon", "argon", "robotics"))
+            ):
                 return ModelCheckResult(
                     model_name=model,
                     status="Restricted (Free Tier)",

@@ -1,6 +1,8 @@
 import asyncio
 import sys
-from checker import detect_provider, APIKeyChecker
+from checker import detect_provider, APIKeyChecker, PROVIDER_MODELS
+from version import APP_NAME, APP_VERSION, APP_VERSION_TUPLE
+import app as tui_app
 
 def test_detect_provider():
     print("Testing detect_provider...")
@@ -88,9 +90,34 @@ async def test_mock_checking():
         assert res_quota.status_code == 429
         print("[SUCCESS] Quota exhausted key flags 429 correctly")
 
+        # Verify updated Gemini curated lineup and mock tier behavior
+        gemini_models = PROVIDER_MODELS["Gemini"]
+        for expected in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-omni-1.2-flash", "gemma-4-31b-it"):
+            assert expected in gemini_models, f"Expected {expected} in Gemini curated models"
+        print("[SUCCESS] Updated Gemini 4 / 3.x / Omni / Gemma 4 models present")
+
+        res_hydrogen = await checker_free.check_single_model("gemini-4-hydrogen", client)
+        assert res_hydrogen.status == "Active", f"Expected Active, got {res_hydrogen.status}"
+        res_flash_38 = await checker_free.check_single_model("gemini-3.8-flash", client)
+        assert res_flash_38.status == "Active", f"Expected Active, got {res_flash_38.status}"
+        res_carbon = await checker_free.check_single_model("gemini-4-carbon", client)
+        assert res_carbon.status == "Restricted (Free Tier)", f"Expected Restricted, got {res_carbon.status}"
+        print("[SUCCESS] Mock free-tier checks handle Gemini 4 / 3.x models accurately")
+
     print("All mock checking tests passed!\n")
+
+def test_version_and_cli():
+    print("Testing version metadata and CLI options...")
+    assert APP_VERSION == "3.0.0", f"Expected 3.0.0, got {APP_VERSION}"
+    assert APP_VERSION_TUPLE == (3, 0, 0, 0), f"Unexpected version tuple: {APP_VERSION_TUPLE}"
+    assert f"v{APP_VERSION}" in tui_app.ModelCheckApp.TITLE
+    args = tui_app.parse_args(["--version"])
+    assert args.version is True
+    assert tui_app.main(["--version"]) == 0
+    print(f"[SUCCESS] {APP_NAME} v{APP_VERSION} metadata and --version CLI check passed!\n")
 
 if __name__ == "__main__":
     test_detect_provider()
     asyncio.run(test_mock_checking())
+    test_version_and_cli()
     print("CONGRATULATIONS: All core tests passed successfully!")

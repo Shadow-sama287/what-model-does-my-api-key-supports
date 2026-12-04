@@ -1,6 +1,8 @@
+import argparse
 import asyncio
 import json
 import os
+import sys
 import time
 from typing import List, Dict, Tuple, Optional, Any
 import httpx
@@ -12,8 +14,19 @@ from textual.binding import Binding
 from textual.message import Message
 
 from checker import APIKeyChecker, detect_provider, PROVIDER_MODELS
+from version import APP_NAME, APP_VERSION
 
-HISTORY_FILE = "keys_history.json"
+
+def get_app_dir() -> str:
+    """Resolve the writable application directory for dev and frozen .exe runs."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+APP_DIR = get_app_dir()
+HISTORY_FILE = os.path.join(APP_DIR, "keys_history.json")
+REPORT_FILE = os.path.join(APP_DIR, "wmd_results.md")
 
 def get_clipboard_text() -> str:
     """Reads text from Windows or fallback system clipboard."""
@@ -121,7 +134,7 @@ def load_keys_history() -> List[Dict[str, str]]:
     if not os.path.exists(HISTORY_FILE):
         return []
     try:
-        with open(HISTORY_FILE, "r") as f:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return []
@@ -145,7 +158,7 @@ def save_key_to_history(provider: str, key: str):
     })
     
     try:
-        with open(HISTORY_FILE, "w") as f:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
     except Exception:
         pass
@@ -160,7 +173,7 @@ def mask_key(provider: str, key: str) -> str:
 
 
 class ModelCheckApp(App):
-    TITLE = "=== WHAT MODEL DOES MY API KEY SUPPORT ==="
+    TITLE = f"=== WHAT MODEL DOES MY API KEY SUPPORT (v{APP_VERSION}) ==="
     show_command_palette = False
     CSS = """
     Screen {
@@ -653,6 +666,7 @@ class ModelCheckApp(App):
             markdown_lines = [
                 "# API Key Support Report",
                 "",
+                f"- **App Version**: {APP_NAME} v{APP_VERSION}",
                 f"- **Provider**: {self.provider_select.value}",
                 f"- **Tested At**: {time.strftime('%Y-%m-%d %H:%M:%S')}",
                 "",
@@ -669,7 +683,7 @@ class ModelCheckApp(App):
             
             report_content = "\n".join(markdown_lines)
             
-            with open("wmd_results.md", "w") as f:
+            with open(REPORT_FILE, "w", encoding="utf-8") as f:
                 f.write(report_content)
             
             self.notify("Results exported to wmd_results.md!", severity="info", timeout=3)
@@ -830,6 +844,32 @@ class ModelCheckApp(App):
                 pass
 
 
-if __name__ == "__main__":
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """Parse command-line options for the application."""
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Interactive TUI to check which LLM models your API key supports.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        help="Show application version and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Application entrypoint."""
+    args = parse_args(argv)
+    if args.version:
+        print(f"{APP_NAME} v{APP_VERSION}")
+        return 0
+
     app = ModelCheckApp()
     app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,9 +10,14 @@ Here is the folder structure for the `wmd-my-API-ks` project:
 
 ```text
 wmd-my-API-ks/
-├── .gitignore            # Excludes virtual environments, caches, key history, and reports
+├── .gitignore            # Excludes virtual environments, build/dist, caches, key history, and reports
+├── .github/workflows/
+│   └── build-release.yml # CI/CD pipeline: runs tests, builds standalone Windows .exe, publishes Releases
 ├── README.md             # High-level overview, launcher commands, and mock key usage
 ├── walkthrough.md        # Detailed breakdown of files, architecture, and diagrams (this file)
+├── MODELS_INFO.md        # Comprehensive guide on rate limits, free tiers, and provider criteria
+├── version.py            # Single source of truth for app name and semantic version (v3.0.0)
+├── wmd-my-API-ks.spec    # PyInstaller packaging spec with Textual/Rich/certifi bundling & Windows version info
 ├── requirements.txt      # Python dependencies (textual, httpx, rich)
 ├── run.bat               # Windows Command Prompt launcher
 ├── run.ps1               # Windows PowerShell launcher
@@ -102,6 +107,14 @@ When you type or paste a key, the program looks at the first few characters and 
 - **Tavily**: Keys starting with `tvly-` (flagged as unsupported for LLM queries).
 
 If the program cannot recognize the pattern, it allows you to select the provider manually.
+
+---
+
+## 🛠️ Key Improvements in Version 3 (`v3.0.0`)
+
+1. **Updated Gemini 4 / 3.x / Omni / Gemma 4 Catalog**: Curated Gemini models refreshed to include `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-omni-1.2-flash`, `gemma-4-31b-it`, and `gemma-4-26b-a4b-it`, alongside paginated `/v1beta/models` discovery and a safer thinking-aware token budget (`maxOutputTokens: 16`).
+2. **Unified Versioning (`version.py`)**: Displays `v3.0.0` in the TUI header and exported Markdown reports, supports `app.py --version` / `-V`, and embeds Windows PE version metadata into compiled executables.
+3. **Portable EXE & GitHub Actions CI/CD**: Added `wmd-my-API-ks.spec` (PyInstaller single-file build collecting Textual, Rich, Pygments, and Certifi assets, with frozen executable path resolution for `keys_history.json` and `wmd_results.md`) and `.github/workflows/build-release.yml` for automated testing, artifact builds, and `v*` tag GitHub Releases.
 
 ---
 
