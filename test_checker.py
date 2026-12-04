@@ -1,6 +1,9 @@
 import asyncio
+import os
 import sys
-from checker import detect_provider, APIKeyChecker, PROVIDER_MODELS
+import tempfile
+import httpx
+from checker import detect_provider, APIKeyChecker, PROVIDER_MODELS, ModelCheckResult
 from version import APP_NAME, APP_VERSION, APP_VERSION_TUPLE
 import app as tui_app
 
@@ -92,8 +95,10 @@ async def test_mock_checking():
 
         # Verify updated Gemini curated lineup and mock tier behavior
         gemini_models = PROVIDER_MODELS["Gemini"]
-        for expected in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-omni-1.2-flash", "gemma-4-31b-it"):
+        for expected in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-omni-1.2-flash", "gemma-4-31b-it", "gemini-pro-latest"):
             assert expected in gemini_models, f"Expected {expected} in Gemini curated models"
+        for expected_or in ("google/gemini-4-hydrogen", "google/gemini-4-neon", "google/gemini-4-carbon"):
+            assert expected_or in PROVIDER_MODELS["OpenRouter"], f"Expected {expected_or} in OpenRouter models"
         print("[SUCCESS] Updated Gemini 4 / 3.x / Omni / Gemma 4 models present")
 
         res_hydrogen = await checker_free.check_single_model("gemini-4-hydrogen", client)
@@ -108,16 +113,104 @@ async def test_mock_checking():
 
 def test_version_and_cli():
     print("Testing version metadata and CLI options...")
-    assert APP_VERSION == "3.0.0", f"Expected 3.0.0, got {APP_VERSION}"
-    assert APP_VERSION_TUPLE == (3, 0, 0, 0), f"Unexpected version tuple: {APP_VERSION_TUPLE}"
+    assert APP_VERSION == "3.0.1", f"Expected 3.0.1, got {APP_VERSION}"
+    assert APP_VERSION_TUPLE == (3, 0, 1, 0), f"Unexpected version tuple: {APP_VERSION_TUPLE}"
     assert f"v{APP_VERSION}" in tui_app.ModelCheckApp.TITLE
     args = tui_app.parse_args(["--version"])
     assert args.version is True
     assert tui_app.main(["--version"]) == 0
     print(f"[SUCCESS] {APP_NAME} v{APP_VERSION} metadata and --version CLI check passed!\n")
 
+async def test_security_and_parsers():
+    print("Testing key redaction, header auth, and parser edge cases...")
+    secret_key = "AIzaSySuperSecretTestKey1234567890"
+    checker = APIKeyChecker("Gemini", secret_key)
+
+    seen_headers = {}
+    seen_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.update(dict(request.headers))
+        seen_urls.append(str(request.url))
+        if "network-fail" in str(request.url):
+            raise httpx.ConnectError(f"Failed connecting with {secret_key}", request=request)
+        return httpx.Response(
+            403,
+            json={"error": {"message": f"Denied for key {secret_key} [billing] [/bold]", "status": "PERMISSION_DENIED"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await checker.check_single_model("gemini-4-carbon", client)
+        assert seen_headers.get("x-goog-api-key") == secret_key, "Gemini key must be passed in header"
+        assert all(secret_key not in u for u in seen_urls), "Gemini key must not appear in URL"
+        assert secret_key not in res.error_message, "Secret key leaked into error_message"
+        assert res.status == "Restricted (Free Tier)"
+
+        err_res = await checker.check_single_model("network-fail", client)
+        assert err_res.status == "Error"
+        assert secret_key not in err_res.error_message, "Secret key leaked into network error"
+
+    # Anthropic 404 should categorize as Unsupported/Inactive
+    anthropic_checker = APIKeyChecker("Anthropic", "sk-ant-test-key")
+    def anth_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"type": "not_found_error", "message": "model not found"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(anth_handler)) as client:
+        anth_res = await anthropic_checker.check_single_model("claude-nonexistent", client)
+        assert anth_res.status == "Unsupported/Inactive", f"Expected Unsupported/Inactive, got {anth_res.status}"
+
+    print("[SUCCESS] Security redaction, header auth, and parser edge cases passed!\n")
+
+async def test_tui_end_to_end():
+    print("Testing Textual TUI end-to-end with markup safety and export...")
+    orig_history = tui_app.HISTORY_FILE
+    orig_report = tui_app.REPORT_FILE
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tui_app.HISTORY_FILE = os.path.join(tmpdir, "keys_history.json")
+        tui_app.REPORT_FILE = os.path.join(tmpdir, "wmd_results.md")
+        try:
+            app = tui_app.ModelCheckApp()
+            async with app.run_test():
+                app.key_input.value = "mock-gemini-free"
+                await app.action_test_key()
+                assert not app.testing_in_progress
+                assert len(app.check_results) == len(PROVIDER_MODELS["Gemini"])
+                assert app.check_results["gemini-4-hydrogen"].status == "Active"
+                assert app.check_results["gemini-4-carbon"].status == "Restricted (Free Tier)"
+
+                # Inject hostile Rich-markup characters to verify details viewer does not crash
+                app.check_results["gemini-4-carbon"] = ModelCheckResult(
+                    model_name="gemini-4-carbon",
+                    status="Error",
+                    status_code=500,
+                    error_message="Upstream [bold][/invalid][403] error payload",
+                    latency_ms=12.5,
+                )
+                app.update_details_from_row("gemini-4-carbon")
+                app.action_export_markdown()
+                assert os.path.exists(tui_app.REPORT_FILE)
+                with open(tui_app.REPORT_FILE, "r", encoding="utf-8") as f:
+                    report_text = f.read()
+                assert f"v{APP_VERSION}" in report_text
+                assert "gemini-4-hydrogen" in report_text
+
+                # Verify history validation handles malformed JSON gracefully and round-trips valid entries
+                with open(tui_app.HISTORY_FILE, "w", encoding="utf-8") as f:
+                    f.write('{"not": "a list"}')
+                assert tui_app.load_keys_history() == []
+                tui_app.save_key_to_history("Gemini", "AIzaSyTestDummyHistoryKey1234567890")
+                loaded = tui_app.load_keys_history()
+                assert len(loaded) == 1 and loaded[0]["provider"] == "Gemini"
+        finally:
+            tui_app.HISTORY_FILE = orig_history
+            tui_app.REPORT_FILE = orig_report
+
+    print("[SUCCESS] Textual TUI end-to-end and Rich markup safety passed!\n")
+
 if __name__ == "__main__":
     test_detect_provider()
     asyncio.run(test_mock_checking())
     test_version_and_cli()
+    asyncio.run(test_security_and_parsers())
+    asyncio.run(test_tui_end_to_end())
     print("CONGRATULATIONS: All core tests passed successfully!")

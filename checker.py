@@ -1,8 +1,8 @@
 import asyncio
-import re
 import time
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass
+from urllib.parse import quote
 import httpx
 
 @dataclass
@@ -24,11 +24,14 @@ PROVIDER_MODELS = {
         "gemini-3.6-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-omni-1.2-flash",
         "gemini-omni-1.1-flash",
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
+        "gemini-pro-latest",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
         "gemini-2.5-flash-lite",
@@ -74,6 +77,13 @@ PROVIDER_MODELS = {
         "liquid/lfm-2.5-1.2b-instruct:free",
         "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
         "openrouter/free",
+        "google/gemini-4-carbon",
+        "google/gemini-4-neon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-argon",
+        "google/gemini-3.1-flash-lite",
+        "google/gemini-3-flash-preview",
+        "google/gemini-3-pro-preview",
         "google/gemini-2.5-flash",
         "openai/gpt-4o-mini",
         "anthropic/claude-3.5-haiku",
@@ -150,6 +160,24 @@ class APIKeyChecker:
             # Default to OpenAI models if generic
             self.models_to_test = PROVIDER_MODELS["OpenAI"]
 
+    def _redact_secret(self, text: str) -> str:
+        """Remove the raw API key from any diagnostic or exception text."""
+        if not text or not self.api_key:
+            return text
+        return text.replace(self.api_key, "[REDACTED]")
+
+    def _extract_error(self, resp: httpx.Response) -> Tuple[Dict[str, Any], str]:
+        """Safely parse provider error JSON and redact any echoed secret key."""
+        error_data: Dict[str, Any] = {}
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                error_data = parsed["error"]
+        except Exception:
+            pass
+        raw_msg = error_data.get("message") or resp.text
+        return error_data, self._redact_secret(str(raw_msg))
+
     async def get_available_models(self) -> List[str]:
         """
         Query the provider API to fetch the list of models registered for the key.
@@ -166,13 +194,15 @@ class APIKeyChecker:
                     # Google Gemini models.list endpoint (paginated; max pageSize=1000)
                     fetched = []
                     page_token = None
+                    headers = {"x-goog-api-key": self.api_key}
                     for _ in range(5):
-                        params = {"pageSize": 1000, "key": self.api_key}
+                        params: Dict[str, Any] = {"pageSize": 1000}
                         if page_token:
                             params["pageToken"] = page_token
                         resp = await client.get(
                             "https://generativelanguage.googleapis.com/v1beta/models",
                             params=params,
+                            headers=headers,
                         )
                         if resp.status_code != 200:
                             break
@@ -196,17 +226,30 @@ class APIKeyChecker:
                     resp = await client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
                     if resp.status_code == 200:
                         data = resp.json()
-                        fetched = [m["id"] for m in data.get("data", [])]
-                        # Filter to text/chat models
-                        chat_fetched = [m for m in fetched if any(x in m for x in ["gpt-", "o1-", "o3-", "text-davinci"])]
+                        fetched = [m["id"] for m in data.get("data", []) if m.get("id")]
+                        excluded_terms = ("audio", "realtime", "transcribe", "tts", "diarize", "search", "image", "instruct")
+                        chat_fetched = [
+                            m for m in fetched
+                            if (
+                                m.startswith(("gpt-", "chatgpt-"))
+                                or m in ("o1", "o3")
+                                or m.startswith(("o1-", "o3-", "o4-"))
+                            )
+                            and not any(ex in m for ex in excluded_terms)
+                        ]
                         if chat_fetched:
-                            return sorted(chat_fetched, key=lambda x: ("gpt-4" in x or "o1" in x or "o3" in x), reverse=True)
+                            ordered = sorted(
+                                dict.fromkeys(chat_fetched),
+                                key=lambda x: ("gpt-4" in x or "gpt-5" in x or x.startswith(("o1", "o3", "o4"))),
+                                reverse=True,
+                            )
+                            return ordered
                 elif self.provider == "Groq":
                     url = "https://api.groq.com/openai/v1/models"
                     resp = await client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
                     if resp.status_code == 200:
                         data = resp.json()
-                        fetched = [m["id"] for m in data.get("data", [])]
+                        fetched = list(dict.fromkeys(m["id"] for m in data.get("data", []) if m.get("id")))
                         if fetched:
                             return fetched
                 elif self.provider == "DeepSeek":
@@ -214,7 +257,7 @@ class APIKeyChecker:
                     resp = await client.get(url, headers={"Authorization": f"Bearer {self.api_key}"})
                     if resp.status_code == 200:
                         data = resp.json()
-                        fetched = [m["id"] for m in data.get("data", [])]
+                        fetched = list(dict.fromkeys(m["id"] for m in data.get("data", []) if m.get("id")))
                         if fetched:
                             return fetched
                 elif self.provider == "OpenRouter":
@@ -226,7 +269,10 @@ class APIKeyChecker:
                         free_ids = []
                         popular_ids = []
                         target_popular = [
-                            "google/gemini-2.5-flash", "google/gemini-2.0-flash-001",
+                            "google/gemini-4-carbon", "google/gemini-4-neon",
+                            "google/gemini-4-hydrogen", "google/gemini-4-argon",
+                            "google/gemini-3.1-flash-lite", "google/gemini-3-flash-preview",
+                            "google/gemini-3-pro-preview", "google/gemini-2.5-flash",
                             "openai/gpt-4o-mini", "openai/gpt-4o",
                             "anthropic/claude-3.5-haiku", "anthropic/claude-3.5-sonnet",
                             "deepseek/deepseek-chat", "deepseek/deepseek-r1",
@@ -234,9 +280,14 @@ class APIKeyChecker:
                         ]
                         for m in fetched:
                             m_id = m.get("id", "")
-                            pricing = m.get("pricing", {})
-                            p_cost = float(pricing.get("prompt", "0") or 0)
-                            c_cost = float(pricing.get("completion", "0") or 0)
+                            if not m_id:
+                                continue
+                            pricing = m.get("pricing") or {}
+                            try:
+                                p_cost = float(pricing.get("prompt", "0") or 0)
+                                c_cost = float(pricing.get("completion", "0") or 0)
+                            except (TypeError, ValueError):
+                                p_cost, c_cost = 1.0, 1.0
                             if m_id.endswith(":free") or (p_cost == 0 and c_cost == 0):
                                 free_ids.append(m_id)
                             elif m_id in target_popular:
@@ -259,14 +310,19 @@ class APIKeyChecker:
         start_time = time.time()
         try:
             if self.provider == "Gemini":
-                # Google Gemini test generate request
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
+                # Pass API key in x-goog-api-key header instead of URL query string to prevent log/error leaks
+                encoded_model = quote(model, safe="")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{encoded_model}:generateContent"
                 payload = {
                     "contents": [{"parts": [{"text": "say ."}]}],
                     # Thinking-capable Gemini models share maxOutputTokens across thought and output tokens
                     "generationConfig": {"maxOutputTokens": 16}
                 }
-                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self.api_key,
+                }
+                resp = await client.post(url, json=payload, headers=headers)
                 latency = (time.time() - start_time) * 1000.0
                 return self._parse_gemini_response(model, resp, latency)
 
@@ -353,7 +409,7 @@ class APIKeyChecker:
                 model_name=model,
                 status="Error",
                 status_code=None,
-                error_message=f"Network Connection Failed: {str(exc)}",
+                error_message=self._redact_secret(f"Network Connection Failed: {str(exc)}"),
                 latency_ms=latency
             )
 
@@ -372,19 +428,25 @@ class APIKeyChecker:
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 if self.provider == "Gemini":
-                    # Fetch models list as a validation test
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={self.api_key}"
-                    resp = await client.get(url)
+                    # Fetch models list via header auth as a lightweight validation check
+                    resp = await client.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models",
+                        params={"pageSize": 1},
+                        headers={"x-goog-api-key": self.api_key},
+                    )
                     if resp.status_code == 200:
                         return True, "API Key is valid."
-                    elif resp.status_code in [400, 403]:
-                        err_msg = ""
-                        try:
-                            err_msg = resp.json().get("error", {}).get("message", "")
-                        except Exception:
-                            pass
-                        if "API key not valid" in err_msg or "INVALID_ARGUMENT" in err_msg or "invalid" in err_msg.lower():
-                            return False, f"Invalid API Key: {err_msg or resp.text}"
+                    elif resp.status_code in [400, 401, 403]:
+                        error_data, err_msg = self._extract_error(resp)
+                        err_status = str(error_data.get("status", ""))
+                        if (
+                            resp.status_code == 401
+                            or "API key not valid" in err_msg
+                            or "API_KEY_INVALID" in err_msg
+                            or "INVALID_ARGUMENT" in err_status
+                            or "invalid" in err_msg.lower()
+                        ):
+                            return False, f"Invalid API Key: {err_msg}"
                         return True, f"Key validated but list failed (Code {resp.status_code}). Proceeding to test individual models."
 
                 elif self.provider in ["OpenAI", "OpenAI-Compatible", "DeepSeek", "Groq"]:
@@ -406,7 +468,10 @@ class APIKeyChecker:
                     # Anthropic doesn't have a simple list models API, test the most basic model
                     model = "claude-3-5-haiku-latest"
                     res = await self.check_single_model(model, client)
-                    if res.status == "Error" and "authentication" in res.error_message.lower():
+                    if res.status_code == 401 or (
+                        res.status == "Error"
+                        and any(tok in res.error_message.lower() for tok in ("authentication", "invalid", "x-api-key"))
+                    ):
                         return False, "Invalid API Key (Authentication Error)."
                     return True, "Proceeding to test models..."
 
@@ -423,7 +488,7 @@ class APIKeyChecker:
                         return False, "Invalid OpenRouter API Key."
 
             except Exception as e:
-                return True, f"Pre-validation skipped due to error: {str(e)}. Testing models..."
+                return True, self._redact_secret(f"Pre-validation skipped due to error: {str(e)}. Testing models...")
 
         return True, "Proceeding with model checks..."
 
@@ -432,13 +497,7 @@ class APIKeyChecker:
         if resp.status_code == 200:
             return ModelCheckResult(model, "Active", 200, "Successfully responded", latency)
 
-        error_data = {}
-        try:
-            error_data = resp.json().get("error", {})
-        except Exception:
-            pass
-
-        msg = error_data.get("message", resp.text)
+        error_data, msg = self._extract_error(resp)
         status = error_data.get("status", "")
 
         # Categorize
@@ -462,14 +521,8 @@ class APIKeyChecker:
         if resp.status_code == 200:
             return ModelCheckResult(model, "Active", 200, "Successfully responded", latency)
 
-        error_data = {}
-        try:
-            error_data = resp.json().get("error", {})
-        except Exception:
-            pass
-
-        msg = error_data.get("message", resp.text)
-        code = error_data.get("code", "")
+        error_data, msg = self._extract_error(resp)
+        code = str(error_data.get("code", ""))
 
         if resp.status_code == 429 or code == "insufficient_quota" or "quota" in msg.lower():
             return ModelCheckResult(model, "Quota Exhausted", resp.status_code, "Insufficient credits / quota exhausted", latency)
@@ -486,13 +539,7 @@ class APIKeyChecker:
         if resp.status_code in [200, 201]:
             return ModelCheckResult(model, "Active", resp.status_code, "Successfully responded", latency)
 
-        error_data = {}
-        try:
-            error_data = resp.json().get("error", {})
-        except Exception:
-            pass
-
-        msg = error_data.get("message", resp.text)
+        error_data, msg = self._extract_error(resp)
         err_type = error_data.get("type", "")
 
         if resp.status_code == 429 or err_type == "rate_limit_error" or "quota" in msg.lower() or "credit" in msg.lower():
@@ -501,7 +548,7 @@ class APIKeyChecker:
         if resp.status_code == 403 or err_type == "permission_error":
             return ModelCheckResult(model, "Restricted (Free Tier)", resp.status_code, "Requires upgraded tier or billing", latency)
 
-        if resp.status_code == 400 and "not found" in msg.lower():
+        if resp.status_code == 404 or err_type == "not_found_error" or (resp.status_code == 400 and "not found" in msg.lower()):
             return ModelCheckResult(model, "Unsupported/Inactive", resp.status_code, "Model not found or unsupported", latency)
 
         return ModelCheckResult(model, "Error", resp.status_code, msg, latency)
@@ -513,7 +560,7 @@ class APIKeyChecker:
                 data = resp.json()
                 if "error" in data:
                     err = data["error"]
-                    msg = err.get("message", "")
+                    msg = self._redact_secret(str(err.get("message", "")))
                     code = err.get("code", 0)
                     if code == 429 or "credit" in msg.lower() or "balance" in msg.lower():
                         return ModelCheckResult(model, "Quota Exhausted", code, f"OpenRouter: {msg}", latency)
@@ -524,13 +571,7 @@ class APIKeyChecker:
                 pass
             return ModelCheckResult(model, "Active", 200, "Successfully responded", latency)
 
-        error_data = {}
-        try:
-            error_data = resp.json().get("error", {})
-        except Exception:
-            pass
-
-        msg = error_data.get("message", resp.text)
+        _, msg = self._extract_error(resp)
 
         if resp.status_code == 429 or "quota" in msg.lower() or "credit" in msg.lower() or "balance" in msg.lower():
             return ModelCheckResult(model, "Quota Exhausted", resp.status_code, "OpenRouter credit exhausted", latency)

@@ -1,4 +1,4 @@
-# What model does my API key support (wmd-my-API-ks) `v3.0.0`
+# What model does my API key support (wmd-my-API-ks) `v3.0.1`
 
 An interactive, premium Terminal User Interface (TUI) application built in Python using **Textual** to check exactly which LLM models your API keys support, distinguish between free-tier restrictions and true quota exhaustion, and keep a secure history of your keys.
 
@@ -66,7 +66,7 @@ run.bat
   pip install pyinstaller
   pyinstaller --clean --noconfirm wmd-my-API-ks.spec
   ```
-- Tagging a release (matching `version.py`, e.g. `git tag v3.0.0 && git push origin v3.0.0`) automatically publishes a GitHub Release with `wmd-my-API-ks.exe` and its SHA-256 checksum.
+- Tagging a release (matching `version.py`, e.g. `git tag v3.0.1 && git push origin v3.0.1`) automatically publishes a GitHub Release with `wmd-my-API-ks.exe` and its SHA-256 checksum.
 
 ---
 
@@ -85,4 +85,6 @@ If you don't have API keys ready or want to test the UI features, you can type o
 
 - `Ctrl + T`: Trigger verification check.
 - `Ctrl + R`: Reset input fields and clear the results table.
-- `Ctrl + Q` / `Esc`: Exit the application.
+- `Ctrl + C`: Copy active models list to clipboard.
+- `Ctrl + E`: Export full verification report to `wmd_results.md`.
+- `Ctrl + Q`: Exit the application.

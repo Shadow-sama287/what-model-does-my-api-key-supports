@@ -3,9 +3,11 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 from typing import List, Dict, Tuple, Optional, Any
 import httpx
+from rich.markup import escape as escape_markup
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical, Grid
@@ -17,29 +19,73 @@ from checker import APIKeyChecker, detect_provider, PROVIDER_MODELS
 from version import APP_NAME, APP_VERSION
 
 
+def _is_dir_writable(path: str) -> bool:
+    """Verify directory write access reliably (including Windows ACLs)."""
+    try:
+        with tempfile.TemporaryFile(dir=path):
+            return True
+    except Exception:
+        return False
+
+
 def get_app_dir() -> str:
     """Resolve the writable application directory for dev and frozen .exe runs."""
     if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+        candidate = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        candidate = os.path.dirname(os.path.abspath(__file__))
+
+    if _is_dir_writable(candidate):
+        return candidate
+
+    fallback_root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    fallback_dir = os.path.join(fallback_root, APP_NAME)
+    os.makedirs(fallback_dir, exist_ok=True)
+    return fallback_dir
 
 
 APP_DIR = get_app_dir()
 HISTORY_FILE = os.path.join(APP_DIR, "keys_history.json")
 REPORT_FILE = os.path.join(APP_DIR, "wmd_results.md")
 
+
+def _configure_win_clipboard(user32, kernel32) -> None:
+    """Declare explicit ctypes signatures to avoid 64-bit pointer truncation on Windows."""
+    from ctypes import c_size_t, c_void_p
+    from ctypes import wintypes
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
 def get_clipboard_text() -> str:
     """Reads text from Windows or fallback system clipboard."""
     try:
         import ctypes
-        from ctypes import wintypes
-        
+
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
-        
+        _configure_win_clipboard(user32, kernel32)
+
         CF_TEXT = 1
         CF_UNICODETEXT = 13
-        
+
         if user32.OpenClipboard(None):
             try:
                 # Try Unicode text first
@@ -51,7 +97,7 @@ def get_clipboard_text() -> str:
                             return ctypes.wstring_at(ptr)
                         finally:
                             kernel32.GlobalUnlock(handle)
-                
+
                 # Try standard ASCII text fallback
                 handle = user32.GetClipboardData(CF_TEXT)
                 if handle:
@@ -85,16 +131,16 @@ def set_clipboard_text(text: str) -> bool:
     """Writes text to Windows or fallback system clipboard."""
     try:
         import ctypes
-        from ctypes import wintypes
-        
+
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
-        
+        _configure_win_clipboard(user32, kernel32)
+
         CF_UNICODETEXT = 13
         GMEM_MOVEABLE = 0x0002
-        
+
         text_utf16 = text.encode("utf-16le") + b"\x00\x00"
-        
+
         if user32.OpenClipboard(None):
             try:
                 user32.EmptyClipboard()
@@ -106,8 +152,10 @@ def set_clipboard_text(text: str) -> bool:
                             ctypes.memmove(ptr, text_utf16, len(text_utf16))
                         finally:
                             kernel32.GlobalUnlock(h_mem)
-                        user32.SetClipboardData(CF_UNICODETEXT, h_mem)
-                        return True
+                        if user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                            return True
+                    # Free allocation only if SetClipboardData did not take ownership
+                    kernel32.GlobalFree(h_mem)
             finally:
                 user32.CloseClipboard()
     except Exception:
@@ -130,12 +178,30 @@ def set_clipboard_text(text: str) -> bool:
     return False
 
 def load_keys_history() -> List[Dict[str, str]]:
-    """Loads keys from local JSON file."""
+    """Loads keys from local JSON file, validating structure."""
     if not os.path.exists(HISTORY_FILE):
         return []
     try:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        valid_entries: List[Dict[str, str]] = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            key = entry.get("key")
+            provider = entry.get("provider", "Unknown")
+            if isinstance(key, str) and key.strip():
+                alias = entry.get("alias")
+                if not isinstance(alias, str) or not alias:
+                    alias = mask_key(str(provider), key)
+                valid_entries.append({
+                    "provider": str(provider),
+                    "key": key,
+                    "alias": alias,
+                })
+        return valid_entries
     except Exception:
         return []
 
@@ -573,8 +639,8 @@ class ModelCheckApp(App):
                 lbl_status = self.query_one("#lbl-key-status", Label)
                 
                 if detected != "Unknown":
-                    lbl_prov.update(f"Provider (Detected): [bold]{detected}[/bold]")
-                    lbl_status.update(f"Format Info: [cyan]{status_msg}[/cyan]")
+                    lbl_prov.update(f"Provider (Detected): [bold]{escape_markup(detected)}[/bold]")
+                    lbl_status.update(f"Format Info: [cyan]{escape_markup(status_msg)}[/cyan]")
                     if detected in PROVIDER_MODELS:
                         self.provider_select.value = detected
                 else:
@@ -630,15 +696,15 @@ class ModelCheckApp(App):
                 error_msg = res.error_message or "No error details available."
                 
                 details_content = (
-                    f"[bold cyan]Model:[/bold cyan] {res.model_name}\n"
-                    f"[bold cyan]Status:[/bold cyan] {status_text} (Code: {code_str})\n"
-                    f"[bold cyan]Latency:[/bold cyan] {latency_str}\n"
+                    f"[bold cyan]Model:[/bold cyan] {escape_markup(res.model_name)}\n"
+                    f"[bold cyan]Status:[/bold cyan] {escape_markup(status_text)} (Code: {escape_markup(code_str)})\n"
+                    f"[bold cyan]Latency:[/bold cyan] {escape_markup(latency_str)}\n"
                     f"[bold cyan]Full API Message/Details:[/bold cyan]\n"
-                    f"{error_msg}"
+                    f"{escape_markup(error_msg)}"
                 )
                 self.details_viewer.update(details_content)
         except Exception as e:
-            self.details_viewer.update(f"Error loading row details: {str(e)}")
+            self.details_viewer.update(f"Error loading row details: {escape_markup(str(e))}")
 
     # --- Actions ---
     def action_copy_active(self) -> None:
@@ -686,7 +752,7 @@ class ModelCheckApp(App):
             with open(REPORT_FILE, "w", encoding="utf-8") as f:
                 f.write(report_content)
             
-            self.notify("Results exported to wmd_results.md!", severity="info", timeout=3)
+            self.notify(f"Results exported to {REPORT_FILE}!", severity="info", timeout=3)
         except Exception as e:
             self.notify(f"Export failed: {str(e)}", severity="error", timeout=3)
 
@@ -725,123 +791,131 @@ class ModelCheckApp(App):
         # Set status to TESTING
         self.status_indicator.update("STATUS: [bold #f0883e]TESTING...[/bold #f0883e]")
         
-        # Determine provider
-        provider = self.provider_select.value
-        if provider == "Auto-Detect":
-            detected, status_msg = detect_provider(key_val)
-            if detected in ["Unknown", "Unsupported"]:
-                self.query_one("#lbl-key-status", Label).update("[red]Could not auto-detect provider. Please choose a provider manually.[/red]")
-                self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
-                self.testing_in_progress = False
-                return
-            provider = detected
+        try:
+            # Determine provider
+            provider = self.provider_select.value
+            if provider == "Auto-Detect":
+                detected, status_msg = detect_provider(key_val)
+                if detected in ["Unknown", "Unsupported"]:
+                    self.query_one("#lbl-key-status", Label).update("[red]Could not auto-detect provider. Please choose a provider manually.[/red]")
+                    self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
+                    return
+                provider = detected
 
-        self.query_one("#lbl-detected-provider", Label).update(f"Testing Provider: [bold]{provider}[/bold]")
-        self.query_one("#lbl-key-status", Label).update("Pre-validating key...")
-        
-        checker = APIKeyChecker(provider, key_val)
-        
-        # 1. Early Validation Check
-        is_valid, validation_msg = await checker.check_key_validity_early()
-        if not is_valid:
-            self.query_one("#lbl-key-status", Label).update(f"[red]Failed Pre-validation: {validation_msg}[/red]")
-            self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
-            self.testing_in_progress = False
-            return
-            
-        self.query_one("#lbl-key-status", Label).update(f"[green]Key Validated. Loading models...[/green]")
-        
-        # Save key to history if checked and valid
-        if self.save_toggle.value and not key_val.startswith("mock-"):
-            save_key_to_history(provider, key_val)
-            self.refresh_history()
-            
-        # 2. Get Models to test
-        models = await checker.get_available_models()
-        if not models:
-            self.query_one("#lbl-key-status", Label).update("[red]No models found to test for this provider.[/red]")
-            self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
-            self.testing_in_progress = False
-            return
-            
-        self.progress_bar.total = len(models)
-        self.progress_bar.progress = 0
-        self.progress_label.update(f"Testing 0/{len(models)} models...")
+            safe_provider = escape_markup(str(provider))
+            self.query_one("#lbl-detected-provider", Label).update(f"Testing Provider: [bold]{safe_provider}[/bold]")
+            self.query_one("#lbl-key-status", Label).update("Pre-validating key...")
 
-        active_count = 0
-        
-        # 3. Test models concurrently in small batches (to prevent hitting limits just from checks)
-        batch_size = 3
-        sem = asyncio.Semaphore(batch_size)
-        
-        async def sem_check(mod, client):
-            async with sem:
-                return await checker.check_single_model(mod, client)
-                
-        # We use a single httpx AsyncClient for connection reuse
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            tasks = [sem_check(model, client) for model in models]
-            
-            # Run concurrently and update TUI as each finishes
-            for future in asyncio.as_completed(tasks):
-                result = await future
-                
-                # Store full result
-                self.check_results[result.model_name] = result
-                
-                # Check status styling
-                status_style = "white"
-                if result.status == "Active":
-                    status_style = "[green]Active[/green]"
-                    active_count += 1
-                elif result.status == "Quota Exhausted":
-                    status_style = "[orange3]Quota Exhausted[/orange3]"
-                elif "Restricted" in result.status:
-                    status_style = "[yellow]Restricted (Free)[/yellow]"
-                elif "Unsupported" in result.status:
-                    status_style = "[bright_black]Unsupported[/bright_black]"
-                else:
-                    status_style = "[red]Error[/red]"
+            checker = APIKeyChecker(str(provider), key_val)
 
-                code_str = str(result.status_code) if result.status_code else "N/A"
-                latency_str = f"{result.latency_ms:.1f}" if result.latency_ms > 0 else "N/A"
-                
-                # Truncate detail message for clean table layout
-                short_err = result.error_message or "Successfully responded"
-                if len(short_err) > 35:
-                    short_err = short_err[:32] + "..."
-                
-                # Add row to table (with specific key matching the model name)
-                self.results_table.add_row(
-                    result.model_name,
-                    status_style,
-                    code_str,
-                    latency_str,
-                    short_err,
-                    key=result.model_name
+            # 1. Early Validation Check
+            is_valid, validation_msg = await checker.check_key_validity_early()
+            if not is_valid:
+                self.query_one("#lbl-key-status", Label).update(
+                    f"[red]Failed Pre-validation: {escape_markup(validation_msg)}[/red]"
                 )
-                
-                # Update progress bar
-                self.progress_bar.progress += 1
-                curr = int(self.progress_bar.progress)
-                self.progress_label.update(f"Testing {curr}/{len(models)} models ({result.model_name})...")
-                self.query_one("#lbl-active-models-count", Label).update(f"Active Models: {active_count}")
+                self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
+                return
 
-        self.progress_label.update(f"[green]Completed testing all {len(models)} models![/green]")
-        self.query_one("#lbl-key-status", Label).update(f"[green]Verification Finished. {active_count} active models.[/green]")
-        
-        # Set status to COMPLETE
-        self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
-        
-        self.testing_in_progress = False
-        
-        # Select first row by default to trigger details update
-        if models:
-            try:
-                self.results_table.move_cursor(row=0)
-                self.update_details_from_row(models[0])
-            except Exception:
-                pass
+            self.query_one("#lbl-key-status", Label).update("[green]Key Validated. Loading models...[/green]")
+
+            # Save key to history if checked and valid
+            if self.save_toggle.value and not key_val.startswith("mock-"):
+                save_key_to_history(str(provider), key_val)
+                self.refresh_history()
+
+            # 2. Get Models to test (deduplicated so DataTable row keys never collide)
+            models = list(dict.fromkeys(await checker.get_available_models()))
+            if not models:
+                self.query_one("#lbl-key-status", Label).update("[red]No models found to test for this provider.[/red]")
+                self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
+                return
+
+            self.progress_bar.total = len(models)
+            self.progress_bar.progress = 0
+            self.progress_label.update(f"Testing 0/{len(models)} models...")
+
+            active_count = 0
+
+            # 3. Test models concurrently in small batches (to prevent hitting limits just from checks)
+            batch_size = 3
+            sem = asyncio.Semaphore(batch_size)
+
+            async def sem_check(mod, client):
+                async with sem:
+                    return await checker.check_single_model(mod, client)
+
+            # We use a single httpx AsyncClient for connection reuse
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                tasks = [sem_check(model, client) for model in models]
+
+                # Run concurrently and update TUI as each finishes
+                for future in asyncio.as_completed(tasks):
+                    result = await future
+
+                    # Store full result
+                    self.check_results[result.model_name] = result
+
+                    # Check status styling
+                    status_style = "white"
+                    if result.status == "Active":
+                        status_style = "[green]Active[/green]"
+                        active_count += 1
+                    elif result.status == "Quota Exhausted":
+                        status_style = "[orange3]Quota Exhausted[/orange3]"
+                    elif "Restricted" in result.status:
+                        status_style = "[yellow]Restricted (Free)[/yellow]"
+                    elif "Unsupported" in result.status:
+                        status_style = "[bright_black]Unsupported[/bright_black]"
+                    else:
+                        status_style = "[red]Error[/red]"
+
+                    code_str = str(result.status_code) if result.status_code else "N/A"
+                    latency_str = f"{result.latency_ms:.1f}" if result.latency_ms > 0 else "N/A"
+
+                    # Truncate detail message for clean table layout
+                    short_err = result.error_message or "Successfully responded"
+                    if len(short_err) > 35:
+                        short_err = short_err[:32] + "..."
+
+                    # Add row to table (with specific key matching the model name)
+                    self.results_table.add_row(
+                        escape_markup(result.model_name),
+                        status_style,
+                        code_str,
+                        latency_str,
+                        escape_markup(short_err),
+                        key=result.model_name
+                    )
+
+                    # Update progress bar
+                    self.progress_bar.progress += 1
+                    curr = int(self.progress_bar.progress)
+                    self.progress_label.update(
+                        f"Testing {curr}/{len(models)} models ({escape_markup(result.model_name)})..."
+                    )
+                    self.query_one("#lbl-active-models-count", Label).update(f"Active Models: {active_count}")
+
+            self.progress_label.update(f"[green]Completed testing all {len(models)} models![/green]")
+            self.query_one("#lbl-key-status", Label).update(f"[green]Verification Finished. {active_count} active models.[/green]")
+
+            # Set status to COMPLETE
+            self.status_indicator.update("STATUS: [bold #56d364]COMPLETE[/bold #56d364]")
+
+            # Select first row by default to trigger details update
+            if models:
+                try:
+                    self.results_table.move_cursor(row=0)
+                    self.update_details_from_row(models[0])
+                except Exception:
+                    pass
+        except Exception as exc:
+            self.query_one("#lbl-key-status", Label).update(
+                f"[red]Unexpected error: {escape_markup(str(exc))}[/red]"
+            )
+            self.status_indicator.update("STATUS: [bold #f85149]ERROR[/bold #f85149]")
+        finally:
+            self.testing_in_progress = False
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

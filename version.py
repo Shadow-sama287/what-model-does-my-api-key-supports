@@ -5,7 +5,7 @@ from typing import Tuple
 
 APP_NAME = "wmd-my-API-ks"
 APP_TITLE = "What model does my API key support"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 
 
 def get_version_tuple(version: str = APP_VERSION) -> Tuple[int, int, int, int]:
