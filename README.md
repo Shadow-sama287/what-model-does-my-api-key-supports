@@ -28,7 +28,7 @@ For official provider specs, rate limits, and free tier criteria, see the [Provi
 - 📝 **Details Viewer Panel**: Long error messages are kept clean. Selecting or highlighting any tested model row dynamically displays its full raw API response/error in a dedicated scrollable panel at the bottom right.
 - 📋 **Copy & Export Functionality**:
   - **Copy Active List** (`Ctrl + C`): Extracts and copies only successfully active models into a clean bulleted list (perfect to paste into coding agent instructions).
-  - **Export Report** (`Ctrl + E`): Exports a clean Markdown table of your full verification results to `wmd_results.md` (which is pre-ignored in `.gitignore`).
+  - **Export Report** (`Ctrl + E`): Prompts you to choose the output format (**Markdown `.md`**, **Plain Text `.txt`**, or **PDF `.pdf`**) and destination file path (with a native **Browse...** file picker).
 - ⚡ **Concurrent Testing**: Utilizes asynchronous batch checking (`httpx`) to test multiple models in seconds without triggering rate limits.
 - 🔒 **Secure Local History**: Saves key history locally to `keys_history.json` (ignored by Git). Keys are masked in dropdown selections (e.g. `AQ.Ab-xxxx...xxxx`) to prevent screen leaks.
 - 🧪 **Mock Testing Mode**: Includes a built-in mock engine to explore all states without using real/paid API keys.
@@ -86,5 +86,5 @@ If you don't have API keys ready or want to test the UI features, you can type o
 - `Ctrl + T`: Trigger verification check.
 - `Ctrl + R`: Reset input fields and clear the results table.
 - `Ctrl + C`: Copy active models list to clipboard.
-- `Ctrl + E`: Export full verification report to `wmd_results.md`.
+- `Ctrl + E`: Open the Export Report dialog (choose `.md`, `.txt`, or `.pdf` and destination path).
 - `Ctrl + Q`: Exit the application.

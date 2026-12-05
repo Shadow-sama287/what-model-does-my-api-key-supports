@@ -1,9 +1,12 @@
 import asyncio
 import os
+import re
 import sys
 import tempfile
+import zlib
 import httpx
 from checker import detect_provider, APIKeyChecker, PROVIDER_MODELS, ModelCheckResult
+from exporter import export_report, normalize_export_path, swap_path_extension
 from version import APP_NAME, APP_VERSION, APP_VERSION_TUPLE
 import app as tui_app
 
@@ -161,8 +164,58 @@ async def test_security_and_parsers():
 
     print("[SUCCESS] Security redaction, header auth, and parser edge cases passed!\n")
 
+def test_report_exporter():
+    print("Testing multi-format report exporter (md, txt, pdf)...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        assert swap_path_extension(os.path.join(tmpdir, "report.md"), "pdf") == os.path.join(tmpdir, "report.pdf")
+        assert swap_path_extension(os.path.join(tmpdir, "custom"), "txt") == os.path.join(tmpdir, "custom.txt")
+        assert normalize_export_path(tmpdir, "pdf") == os.path.abspath(os.path.join(tmpdir, "wmd_results.pdf"))
+
+        # Generate enough rows to verify multi-page PDF pagination as well
+        results = [
+            ModelCheckResult("gemini-4-hydrogen", "Active", 200, "", 42.5),
+            ModelCheckResult("gemini-4-carbon", "Restricted (Free Tier)", 403, "Billing required [test]", 110.2),
+            ModelCheckResult("gemini-1.0-pro", "Unsupported/Inactive", 404, "Deprecated model", 88.0),
+        ] + [
+            ModelCheckResult(f"extra-model-{i}", "Quota Exhausted", 429, "Rate limit exceeded for key", 15.0 + i)
+            for i in range(40)
+        ]
+
+        md_path = export_report(results, "Gemini", os.path.join(tmpdir, "sub", "out_report"), "md")
+        assert md_path.endswith(".md") and os.path.exists(md_path)
+        with open(md_path, "r", encoding="utf-8") as f:
+            md_text = f.read()
+        assert "# API Key Support Report" in md_text
+        assert "gemini-4-hydrogen" in md_text
+
+        txt_path = export_report(results, "Gemini", os.path.join(tmpdir, "out_report.md"), "txt")
+        assert txt_path.endswith(".txt") and os.path.exists(txt_path)
+        with open(txt_path, "r", encoding="utf-8") as f:
+            txt_text = f.read()
+        assert "API Key Support Report" in txt_text
+        assert "Provider     : Gemini" in txt_text
+        assert "gemini-4-carbon" in txt_text
+
+        pdf_path = export_report(results, "Gemini", os.path.join(tmpdir, "custom_pdf"), "pdf")
+        assert pdf_path.endswith(".pdf") and os.path.exists(pdf_path)
+        with open(pdf_path, "rb") as f:
+            pdf_bytes = f.read()
+        assert pdf_bytes.startswith(b"%PDF-1.4")
+        assert pdf_bytes.rstrip().endswith(b"%%EOF")
+        assert b"/Count 3" in pdf_bytes, "Expected 3-page PDF for 43 rows"
+
+        streams = re.findall(b"stream\n(.*?)\nendstream", pdf_bytes, flags=re.DOTALL)
+        assert len(streams) == 3, f"Expected 3 compressed page streams, got {len(streams)}"
+        decompressed = b"\n".join(zlib.decompress(s) for s in streams).decode("cp1252")
+        assert "API Key Support Report" in decompressed
+        assert "gemini-4-hydrogen" in decompressed
+        assert "Page 3 of 3" in decompressed
+
+    print("[SUCCESS] Multi-format report exporter (md, txt, pdf) passed!\n")
+
+
 async def test_tui_end_to_end():
-    print("Testing Textual TUI end-to-end with markup safety and export...")
+    print("Testing Textual TUI end-to-end with markup safety and interactive export...")
     orig_history = tui_app.HISTORY_FILE
     orig_report = tui_app.REPORT_FILE
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -170,7 +223,7 @@ async def test_tui_end_to_end():
         tui_app.REPORT_FILE = os.path.join(tmpdir, "wmd_results.md")
         try:
             app = tui_app.ModelCheckApp()
-            async with app.run_test():
+            async with app.run_test(size=(120, 40)) as pilot:
                 app.key_input.value = "mock-gemini-free"
                 await app.action_test_key()
                 assert not app.testing_in_progress
@@ -187,9 +240,61 @@ async def test_tui_end_to_end():
                     latency_ms=12.5,
                 )
                 app.update_details_from_row("gemini-4-carbon")
-                app.action_export_markdown()
-                assert os.path.exists(tui_app.REPORT_FILE)
-                with open(tui_app.REPORT_FILE, "r", encoding="utf-8") as f:
+
+                # 1. Click Export Report -> cancel without saving
+                await pilot.click("#btn-export-report")
+                await pilot.pause()
+                assert isinstance(app.screen, tui_app.ExportReportModal)
+                await pilot.click("#btn-cancel-export")
+                await pilot.pause()
+                assert not os.path.exists(tui_app.REPORT_FILE)
+
+                # 2. Export as TXT to a custom path via the modal
+                custom_txt = os.path.join(tmpdir, "custom_dir", "my_report.md")
+                await pilot.click("#btn-export-report")
+                await pilot.pause()
+                assert isinstance(app.screen, tui_app.ExportReportModal)
+                app.screen.query_one("#export-path-input", tui_app.Input).value = custom_txt
+                await pilot.click("#radio-fmt-txt")
+                await pilot.pause()
+                updated_input = app.screen.query_one("#export-path-input", tui_app.Input).value
+                assert updated_input.endswith(".txt"), f"Expected .txt swap, got {updated_input}"
+                await pilot.click("#btn-confirm-export")
+                await pilot.pause()
+                expected_txt = os.path.join(tmpdir, "custom_dir", "my_report.txt")
+                assert os.path.exists(expected_txt)
+                with open(expected_txt, "r", encoding="utf-8") as f:
+                    txt_report = f.read()
+                assert f"v{APP_VERSION}" in txt_report
+                assert "Provider     : Gemini" in txt_report
+                assert "gemini-4-hydrogen" in txt_report
+
+                # 3. Export as PDF to a custom path via the modal
+                custom_pdf = os.path.join(tmpdir, "my_report.pdf")
+                await pilot.click("#btn-export-report")
+                await pilot.pause()
+                assert isinstance(app.screen, tui_app.ExportReportModal)
+                await pilot.click("#radio-fmt-pdf")
+                await pilot.pause()
+                app.screen.query_one("#export-path-input", tui_app.Input).value = custom_pdf
+                await pilot.click("#btn-confirm-export")
+                await pilot.pause()
+                assert os.path.exists(custom_pdf)
+                with open(custom_pdf, "rb") as f:
+                    assert f.read(8) == b"%PDF-1.4"
+
+                # 4. Export as Markdown to a custom path via the modal
+                custom_md = os.path.join(tmpdir, "final_report.md")
+                await pilot.click("#btn-export-report")
+                await pilot.pause()
+                assert isinstance(app.screen, tui_app.ExportReportModal)
+                await pilot.click("#radio-fmt-md")
+                await pilot.pause()
+                app.screen.query_one("#export-path-input", tui_app.Input).value = custom_md
+                await pilot.click("#btn-confirm-export")
+                await pilot.pause()
+                assert os.path.exists(custom_md)
+                with open(custom_md, "r", encoding="utf-8") as f:
                     report_text = f.read()
                 assert f"v{APP_VERSION}" in report_text
                 assert "gemini-4-hydrogen" in report_text
@@ -205,12 +310,13 @@ async def test_tui_end_to_end():
             tui_app.HISTORY_FILE = orig_history
             tui_app.REPORT_FILE = orig_report
 
-    print("[SUCCESS] Textual TUI end-to-end and Rich markup safety passed!\n")
+    print("[SUCCESS] Textual TUI end-to-end, interactive export, and Rich markup safety passed!\n")
 
 if __name__ == "__main__":
     test_detect_provider()
     asyncio.run(test_mock_checking())
     test_version_and_cli()
     asyncio.run(test_security_and_parsers())
+    test_report_exporter()
     asyncio.run(test_tui_end_to_end())
     print("CONGRATULATIONS: All core tests passed successfully!")

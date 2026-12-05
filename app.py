@@ -11,11 +11,13 @@ from rich.markup import escape as escape_markup
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical, Grid
-from textual.widgets import Header, Footer, Input, Select, Button, Label, Checkbox, DataTable, ProgressBar, Static
+from textual.screen import ModalScreen
+from textual.widgets import Header, Footer, Input, Select, Button, Label, Checkbox, DataTable, ProgressBar, Static, RadioSet, RadioButton
 from textual.binding import Binding
 from textual.message import Message
 
 from checker import APIKeyChecker, detect_provider, PROVIDER_MODELS
+from exporter import SUPPORTED_FORMATS, export_report, normalize_format, swap_path_extension
 from version import APP_NAME, APP_VERSION
 
 
@@ -236,6 +238,309 @@ def mask_key(provider: str, key: str) -> str:
     if len(key) <= 10:
         return f"{provider} ({key}...)"
     return f"{provider} ({key[:8]}...{key[-4:]})"
+
+
+def open_save_file_dialog(initial_path: str, file_format: str) -> Optional[Tuple[str, str]]:
+    """Open a native OS Save As file dialog and return (selected_path, format) or None."""
+    fmt = normalize_format(file_format)
+    initial_dir = os.path.dirname(os.path.abspath(initial_path)) if initial_path else APP_DIR
+    if not os.path.isdir(initial_dir):
+        initial_dir = APP_DIR
+    initial_name = os.path.basename(initial_path) if initial_path else f"wmd_results.{fmt}"
+    if not initial_name:
+        initial_name = f"wmd_results.{fmt}"
+
+    filter_index_map = {"md": 1, "txt": 2, "pdf": 3}
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class OPENFILENAMEW(ctypes.Structure):
+                _fields_ = [
+                    ("lStructSize", wintypes.DWORD),
+                    ("hwndOwner", wintypes.HWND),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("lpstrFilter", wintypes.LPCWSTR),
+                    ("lpstrCustomFilter", wintypes.LPWSTR),
+                    ("nMaxCustFilter", wintypes.DWORD),
+                    ("nFilterIndex", wintypes.DWORD),
+                    ("lpstrFile", ctypes.c_void_p),
+                    ("nMaxFile", wintypes.DWORD),
+                    ("lpstrFileTitle", wintypes.LPWSTR),
+                    ("nMaxFileTitle", wintypes.DWORD),
+                    ("lpstrInitialDir", wintypes.LPCWSTR),
+                    ("lpstrTitle", wintypes.LPCWSTR),
+                    ("Flags", wintypes.DWORD),
+                    ("nFileOffset", wintypes.WORD),
+                    ("nFileExtension", wintypes.WORD),
+                    ("lpstrDefExt", wintypes.LPCWSTR),
+                    ("lCustData", wintypes.LPARAM),
+                    ("lpfnHook", ctypes.c_void_p),
+                    ("lpTemplateName", wintypes.LPCWSTR),
+                    ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", wintypes.DWORD),
+                    ("FlagsEx", wintypes.DWORD),
+                ]
+
+            OFN_OVERWRITEPROMPT = 0x00000002
+            OFN_NOCHANGEDIR = 0x00000008
+            OFN_PATHMUSTEXIST = 0x00000800
+
+            file_buf = ctypes.create_unicode_buffer(initial_name, 4096)
+            ofn = OPENFILENAMEW()
+            ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+            ofn.lpstrFilter = (
+                "Markdown (*.md)\0*.md\0"
+                "Plain Text (*.txt)\0*.txt\0"
+                "PDF Document (*.pdf)\0*.pdf\0"
+                "All Files (*.*)\0*.*\0\0"
+            )
+            ofn.nFilterIndex = filter_index_map.get(fmt, 1)
+            ofn.lpstrFile = ctypes.addressof(file_buf)
+            ofn.nMaxFile = len(file_buf)
+            ofn.lpstrInitialDir = initial_dir
+            ofn.lpstrTitle = "Save API Key Support Report"
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            ofn.lpstrDefExt = fmt
+
+            comdlg32 = ctypes.windll.comdlg32
+            comdlg32.GetSaveFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+            comdlg32.GetSaveFileNameW.restype = wintypes.BOOL
+
+            if comdlg32.GetSaveFileNameW(ctypes.byref(ofn)):
+                selected_path = file_buf.value.strip()
+                if not selected_path:
+                    return None
+                ext = os.path.splitext(selected_path)[1].lower().lstrip(".")
+                if ext in SUPPORTED_FORMATS:
+                    chosen_fmt = ext
+                else:
+                    index_to_fmt = {1: "md", 2: "txt", 3: "pdf"}
+                    chosen_fmt = index_to_fmt.get(ofn.nFilterIndex, fmt)
+                return selected_path, chosen_fmt
+            return None
+        except Exception:
+            pass
+
+    # Fallback for non-Windows desktops
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.asksaveasfilename(
+            title="Save API Key Support Report",
+            initialdir=initial_dir,
+            initialfile=initial_name,
+            defaultextension=f".{fmt}",
+            filetypes=[
+                ("Markdown", "*.md"),
+                ("Plain Text", "*.txt"),
+                ("PDF Document", "*.pdf"),
+                ("All Files", "*.*"),
+            ],
+        )
+        root.destroy()
+        if not selected:
+            return None
+        ext = os.path.splitext(selected)[1].lower().lstrip(".")
+        chosen_fmt = ext if ext in SUPPORTED_FORMATS else fmt
+        return selected, chosen_fmt
+    except Exception:
+        return None
+
+
+class ExportReportModal(ModalScreen[Optional[Tuple[str, str]]]):
+    """Modal dialog allowing the user to pick report format (md/txt/pdf) and save location."""
+
+    BINDINGS = [
+        Binding("escape", "cancel_export", "Cancel", show=False),
+    ]
+
+    CSS = """
+    ExportReportModal {
+        align: center middle;
+        background: rgba(10, 14, 20, 0.78);
+    }
+
+    #export-modal-dialog {
+        width: 76;
+        max-width: 92%;
+        height: auto;
+        background: #161b22;
+        border: round #58a6ff;
+        padding: 1 2;
+    }
+
+    .export-field-label {
+        color: #8b949e;
+        text-style: bold;
+        margin-top: 1;
+        margin-bottom: 0;
+    }
+
+    #export-format-radios {
+        background: #0d1117;
+        border: solid #30363d;
+        padding: 0 1;
+        margin-top: 0;
+        margin-bottom: 1;
+        height: auto;
+    }
+
+    #export-path-row {
+        height: auto;
+        margin-top: 0;
+        margin-bottom: 0;
+    }
+
+    #export-path-input {
+        width: 4fr;
+        margin-bottom: 0;
+    }
+
+    #btn-browse-export {
+        width: 1fr;
+        min-width: 12;
+        margin-top: 0;
+        margin-left: 1;
+        height: 3;
+    }
+
+    #export-modal-error {
+        color: #f85149;
+        height: auto;
+        margin-top: 1;
+        margin-bottom: 0;
+    }
+
+    #export-modal-actions {
+        height: auto;
+        margin-top: 1;
+    }
+
+    #btn-confirm-export {
+        width: 1fr;
+        background: #238636;
+        color: #ffffff;
+        border: solid #2ea043;
+        margin-top: 0;
+        margin-right: 1;
+    }
+    #btn-confirm-export:hover {
+        background: #2ea043;
+    }
+
+    #btn-cancel-export {
+        width: 1fr;
+        margin-top: 0;
+    }
+    """
+
+    RADIO_ID_TO_FORMAT = {
+        "radio-fmt-md": "md",
+        "radio-fmt-txt": "txt",
+        "radio-fmt-pdf": "pdf",
+    }
+    FORMAT_TO_RADIO_ID = {v: k for k, v in RADIO_ID_TO_FORMAT.items()}
+
+    def __init__(self, default_path: str, default_format: str = "md") -> None:
+        super().__init__()
+        self._selected_format = normalize_format(default_format)
+        self._default_path = swap_path_extension(default_path, self._selected_format)
+        self._syncing_radio = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="export-modal-dialog"):
+            yield Label("[ EXPORT VERIFICATION REPORT ]", classes="panel-title")
+            yield Label("Select Output Format", classes="export-field-label")
+            with RadioSet(id="export-format-radios"):
+                yield RadioButton("Markdown (.md)", value=(self._selected_format == "md"), id="radio-fmt-md")
+                yield RadioButton("Plain Text (.txt)", value=(self._selected_format == "txt"), id="radio-fmt-txt")
+                yield RadioButton("PDF Document (.pdf)", value=(self._selected_format == "pdf"), id="radio-fmt-pdf")
+            yield Label("Save File Location", classes="export-field-label")
+            with Horizontal(id="export-path-row"):
+                yield Input(
+                    value=self._default_path,
+                    placeholder="Enter destination file path...",
+                    id="export-path-input",
+                )
+                yield Button("Browse...", id="btn-browse-export")
+            yield Label("", id="export-modal-error")
+            with Horizontal(id="export-modal-actions"):
+                yield Button("Save Report", id="btn-confirm-export")
+                yield Button("Cancel", id="btn-cancel-export")
+
+    def on_mount(self) -> None:
+        self.query_one("#export-format-radios", RadioSet).focus()
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if self._syncing_radio or event.radio_set.id != "export-format-radios":
+            return
+        pressed_id = event.pressed.id or ""
+        new_fmt = self.RADIO_ID_TO_FORMAT.get(pressed_id)
+        if not new_fmt:
+            return
+        self._selected_format = new_fmt
+        path_input = self.query_one("#export-path-input", Input)
+        path_input.value = swap_path_extension(path_input.value, new_fmt)
+        self.query_one("#export-modal-error", Label).update("")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "export-path-input":
+            self._confirm_save()
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-cancel-export":
+            self.action_cancel_export()
+        elif event.button.id == "btn-confirm-export":
+            self._confirm_save()
+        elif event.button.id == "btn-browse-export":
+            await self._browse_destination()
+
+    async def _browse_destination(self) -> None:
+        browse_btn = self.query_one("#btn-browse-export", Button)
+        path_input = self.query_one("#export-path-input", Input)
+        browse_btn.disabled = True
+        try:
+            selection = await asyncio.to_thread(
+                open_save_file_dialog,
+                path_input.value.strip() or self._default_path,
+                self._selected_format,
+            )
+            if selection is None:
+                return
+            chosen_path, chosen_fmt = selection
+            self._selected_format = chosen_fmt
+            self._syncing_radio = True
+            try:
+                target_radio_id = self.FORMAT_TO_RADIO_ID.get(chosen_fmt)
+                if target_radio_id:
+                    self.query_one(f"#{target_radio_id}", RadioButton).value = True
+            finally:
+                self._syncing_radio = False
+            path_input.value = chosen_path
+            self.query_one("#export-modal-error", Label).update("")
+        finally:
+            browse_btn.disabled = False
+
+    def _confirm_save(self) -> None:
+        path_val = self.query_one("#export-path-input", Input).value.strip()
+        if not path_val:
+            self.query_one("#export-modal-error", Label).update("Please enter a destination file path.")
+            self.query_one("#export-path-input", Input).focus()
+            return
+        self.dismiss((path_val, self._selected_format))
+
+    def action_cancel_export(self) -> None:
+        self.dismiss(None)
 
 
 class ModelCheckApp(App):
@@ -483,7 +788,7 @@ class ModelCheckApp(App):
         background: #30363d;
     }
 
-    #btn-export-markdown {
+    #btn-export-report {
         width: 1fr;
         background: #21262d;
         color: #58a6ff;
@@ -492,7 +797,7 @@ class ModelCheckApp(App):
         margin: 0;
         text-style: bold;
     }
-    #btn-export-markdown:hover {
+    #btn-export-report:hover {
         background: #30363d;
     }
     """
@@ -502,7 +807,7 @@ class ModelCheckApp(App):
         Binding("ctrl+t", "test_key", "Test Key", show=True),
         Binding("ctrl+r", "reset", "Reset UI", show=True),
         Binding("ctrl+c", "copy_active", "Copy Active", show=True),
-        Binding("ctrl+e", "export_markdown", "Export MD", show=True),
+        Binding("ctrl+e", "export_report", "Export Report", show=True),
     ]
 
     def __init__(self, **kwargs):
@@ -510,6 +815,9 @@ class ModelCheckApp(App):
         self.saved_keys: List[Dict[str, str]] = []
         self.testing_in_progress = False
         self.check_results: Dict[str, Any] = {}
+        self.last_tested_provider: Optional[str] = None
+        self._last_export_path: Optional[str] = None
+        self._last_export_format: str = "md"
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -595,7 +903,7 @@ class ModelCheckApp(App):
                 # Copy/Export Buttons
                 with Horizontal(id="action-buttons-container"):
                     yield Button("Copy Active List", id="btn-copy-active")
-                    yield Button("Export Report", id="btn-export-markdown")
+                    yield Button("Export Report", id="btn-export-report")
 
         yield Footer()
 
@@ -670,8 +978,8 @@ class ModelCheckApp(App):
                 self.notify("Clipboard is empty or inaccessible.", severity="warning", timeout=2)
         elif event.button.id == "btn-copy-active":
             self.action_copy_active()
-        elif event.button.id == "btn-export-markdown":
-            self.action_export_markdown()
+        elif event.button.id == "btn-export-report":
+            self.action_export_report()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """Dynamically displays details of the currently highlighted row."""
@@ -722,39 +1030,44 @@ class ModelCheckApp(App):
         else:
             self.notify("Failed to copy to clipboard.", severity="error", timeout=2)
 
-    def action_export_markdown(self) -> None:
-        """Action handler to export report to markdown."""
+    def action_export_report(self) -> None:
+        """Open the export dialog to choose file location and format (md, txt, or pdf)."""
         if not self.check_results:
             self.notify("No results to export. Run a test first.", severity="warning", timeout=2)
             return
-        
+
+        default_path = self._last_export_path or REPORT_FILE
+        self.push_screen(
+            ExportReportModal(default_path=default_path, default_format=self._last_export_format),
+            callback=self._on_export_modal_dismissed,
+        )
+
+    def _on_export_modal_dismissed(self, selection: Optional[Tuple[str, str]]) -> None:
+        """Write the report in the chosen format and location after modal confirmation."""
+        if selection is None:
+            return
+
+        file_path, file_format = selection
+        provider_label = self.last_tested_provider or str(self.provider_select.value)
+        default_dir = os.path.dirname(REPORT_FILE) or APP_DIR
+
         try:
-            markdown_lines = [
-                "# API Key Support Report",
-                "",
-                f"- **App Version**: {APP_NAME} v{APP_VERSION}",
-                f"- **Provider**: {self.provider_select.value}",
-                f"- **Tested At**: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-                "",
-                "| Model Name | Status | Status Code | Latency | Details / API Error |",
-                "|---|---|---|---|---|",
-            ]
-            for res in self.check_results.values():
-                code_str = str(res.status_code) if res.status_code else "N/A"
-                latency_str = f"{res.latency_ms:.1f}ms" if res.latency_ms > 0 else "N/A"
-                err_cleaned = (res.error_message or "Successfully responded").replace("|", "\\|").replace("\n", " ")
-                markdown_lines.append(
-                    f"| {res.model_name} | {res.status} | {code_str} | {latency_str} | {err_cleaned} |"
-                )
-            
-            report_content = "\n".join(markdown_lines)
-            
-            with open(REPORT_FILE, "w", encoding="utf-8") as f:
-                f.write(report_content)
-            
-            self.notify(f"Results exported to {REPORT_FILE}!", severity="info", timeout=3)
+            saved_path = export_report(
+                self.check_results.values(),
+                provider=provider_label,
+                file_path=file_path,
+                file_format=file_format,
+                default_dir=default_dir,
+            )
+            self._last_export_path = saved_path
+            self._last_export_format = normalize_format(file_format)
+            self.notify(
+                f"Report exported ({self._last_export_format.upper()}) to {saved_path}!",
+                severity="info",
+                timeout=4,
+            )
         except Exception as e:
-            self.notify(f"Export failed: {str(e)}", severity="error", timeout=3)
+            self.notify(f"Export failed: {str(e)}", severity="error", timeout=4)
 
     def action_reset(self) -> None:
         """Resets the UI states."""
@@ -771,6 +1084,7 @@ class ModelCheckApp(App):
         self.progress_bar.progress = 0
         self.results_table.clear()
         self.check_results = {}
+        self.last_tested_provider = None
         self.details_viewer.update("Highlight or select a model row above to view full details.")
 
     async def action_test_key(self) -> None:
@@ -803,6 +1117,7 @@ class ModelCheckApp(App):
                 provider = detected
 
             safe_provider = escape_markup(str(provider))
+            self.last_tested_provider = str(provider)
             self.query_one("#lbl-detected-provider", Label).update(f"Testing Provider: [bold]{safe_provider}[/bold]")
             self.query_one("#lbl-key-status", Label).update("Pre-validating key...")
 
